@@ -317,7 +317,10 @@ describe('obsidian_get_note / not-found suggestions', () => {
 });
 
 describe('obsidian_get_note / includeLinks', () => {
-  function mockFullNote(content: string): void {
+  function mockFullNote(
+    content: string,
+    metadata: { links?: string[]; backlinks?: string[] } = {},
+  ): void {
     harness
       .current()
       .pool.intercept({ path: '/vault/Note.md', method: 'GET' })
@@ -329,6 +332,7 @@ describe('obsidian_get_note / includeLinks', () => {
           frontmatter: {},
           tags: [],
           stat: { ctime: 0, mtime: 0, size: 0 },
+          ...metadata,
         },
         { headers: { 'content-type': 'application/json' } },
       );
@@ -377,6 +381,25 @@ describe('obsidian_get_note / includeLinks', () => {
       { target: 'Project Plan', type: 'wikilink' },
       { target: 'Project Plan', type: 'wikilink' },
     ]);
+  });
+
+  it('surfaces Obsidian-resolved outgoing links and backlinks', async () => {
+    mockFullNote('See [[Other]].', {
+      links: ['Notes/Other.md'],
+      backlinks: ['Projects/Source.md'],
+    });
+    const input = obsidianGetNote.input.parse({
+      format: 'full',
+      target: { type: 'path', path: 'Note.md' },
+      includeLinks: true,
+    });
+    const out = await obsidianGetNote.handler(
+      input,
+      createMockContext({ errors: obsidianGetNote.errors }),
+    );
+    if (out.result.format !== 'full') throw new Error('expected full branch');
+    expect(out.result.resolvedOutgoingLinks).toEqual(['Notes/Other.md']);
+    expect(out.result.backlinks).toEqual(['Projects/Source.md']);
   });
 
   it('captures internal markdown links and filters external URIs', async () => {

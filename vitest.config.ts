@@ -6,11 +6,11 @@
  *
  * @module vitest.config
  */
-
+import { fileURLToPath } from 'node:url';
 import coreConfig from '@cyanheads/mcp-ts-core/vitest.config';
 import { defineConfig, mergeConfig } from 'vitest/config';
 
-const alias = { '@/': new URL('./src/', import.meta.url).pathname };
+const alias = { '@': fileURLToPath(new URL('./src/', import.meta.url)) };
 
 export default mergeConfig(
   coreConfig,
@@ -20,6 +20,7 @@ export default mergeConfig(
       projects: [
         {
           extends: true,
+          resolve: { alias },
           test: {
             name: 'unit',
             include: ['src/**/*.test.ts', 'tests/**/*.test.ts'],

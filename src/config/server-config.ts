@@ -112,10 +112,35 @@ const ServerConfigSchema = z.object({
     .positive()
     .default(30_000)
     .describe('Per-request timeout in milliseconds.'),
+  cliPath: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+    z
+      .string()
+      .min(1)
+      .default('obsidian')
+      .describe(
+        'Obsidian CLI executable used for native file/folder structure operations that the Local REST API does not expose. The process is invoked directly without a shell.',
+      ),
+  ),
+  vaultName: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+    z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        'Optional exact Obsidian vault name passed to the CLI. When unset, the CLI uses the active vault.',
+      ),
+  ),
   enableCommands: envBoolean
     .default(false)
     .describe(
       'Opt-in flag for the command-palette pair (`obsidian_list_commands` + `obsidian_execute_command`). Off by default — Obsidian commands are opaque and can be destructive.',
+    ),
+  enableDelete: envBoolean
+    .default(false)
+    .describe(
+      'Opt-in flag for `obsidian_delete_note` and `obsidian_delete_folder`. Off by default so delete operations stay absent from tools/list unless explicitly enabled.',
     ),
   readPaths: envPathList.describe(
     'Optional vault-relative folder allowlist for read operations. Comma-separated; prefix-based with implicit recursion; case-insensitive; trailing slashes normalized. Unset = full vault.',
@@ -150,7 +175,10 @@ export function getServerConfig(): ServerConfig {
     baseUrl: 'OBSIDIAN_BASE_URL',
     verifySsl: 'OBSIDIAN_VERIFY_SSL',
     requestTimeoutMs: 'OBSIDIAN_REQUEST_TIMEOUT_MS',
+    cliPath: 'OBSIDIAN_CLI_PATH',
+    vaultName: 'OBSIDIAN_VAULT_NAME',
     enableCommands: 'OBSIDIAN_ENABLE_COMMANDS',
+    enableDelete: 'OBSIDIAN_ENABLE_DELETE',
     readPaths: 'OBSIDIAN_READ_PATHS',
     writePaths: 'OBSIDIAN_WRITE_PATHS',
     readOnly: 'OBSIDIAN_READ_ONLY',

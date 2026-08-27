@@ -93,7 +93,7 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.9",
+    "@biomejs/biome": "^2.5.10",
     "@socketsecurity/bun-security-scanner": "^1.1.2",
     "@types/node": "^26.2.0",
     "depcheck": "^1.4.7",

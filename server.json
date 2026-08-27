@@ -53,8 +53,28 @@
           "default": "30000"
         },
         {
+          "name": "OBSIDIAN_CLI_PATH",
+          "description": "Obsidian CLI executable used for native file/folder structure operations. Invoked directly without a shell.",
+          "format": "string",
+          "isRequired": false,
+          "default": "obsidian"
+        },
+        {
+          "name": "OBSIDIAN_VAULT_NAME",
+          "description": "Optional exact vault name used by Obsidian CLI structure operations. Unset uses the active vault.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
           "name": "OBSIDIAN_ENABLE_COMMANDS",
           "description": "Opt-in flag for the command-palette pair (obsidian_list_commands + obsidian_execute_command). Off by default — Obsidian commands are opaque and can be destructive.",
+          "format": "string",
+          "isRequired": false,
+          "default": "false"
+        },
+        {
+          "name": "OBSIDIAN_ENABLE_DELETE",
+          "description": "Opt-in flag for note and folder deletion. Off by default so both delete tools are absent from tools/list.",
           "format": "string",
           "isRequired": false,
           "default": "false"
@@ -141,8 +161,28 @@
           "default": "30000"
         },
         {
+          "name": "OBSIDIAN_CLI_PATH",
+          "description": "Obsidian CLI executable used for native file/folder structure operations. Invoked directly without a shell.",
+          "format": "string",
+          "isRequired": false,
+          "default": "obsidian"
+        },
+        {
+          "name": "OBSIDIAN_VAULT_NAME",
+          "description": "Optional exact vault name used by Obsidian CLI structure operations. Unset uses the active vault.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
           "name": "OBSIDIAN_ENABLE_COMMANDS",
           "description": "Opt-in flag for the command-palette pair (obsidian_list_commands + obsidian_execute_command). Off by default — Obsidian commands are opaque and can be destructive.",
+          "format": "string",
+          "isRequired": false,
+          "default": "false"
+        },
+        {
+          "name": "OBSIDIAN_ENABLE_DELETE",
+          "description": "Opt-in flag for note and folder deletion. Off by default so both delete tools are absent from tools/list.",
           "format": "string",
           "isRequired": false,
           "default": "false"

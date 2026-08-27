@@ -28,7 +28,10 @@
         "OBSIDIAN_BASE_URL": "${OBSIDIAN_BASE_URL}",
         "OBSIDIAN_VERIFY_SSL": "${OBSIDIAN_VERIFY_SSL}",
         "OBSIDIAN_REQUEST_TIMEOUT_MS": "${OBSIDIAN_REQUEST_TIMEOUT_MS}",
+        "OBSIDIAN_CLI_PATH": "${OBSIDIAN_CLI_PATH}",
+        "OBSIDIAN_VAULT_NAME": "${OBSIDIAN_VAULT_NAME}",
         "OBSIDIAN_ENABLE_COMMANDS": "${OBSIDIAN_ENABLE_COMMANDS}",
+        "OBSIDIAN_ENABLE_DELETE": "${OBSIDIAN_ENABLE_DELETE}",
         "OBSIDIAN_READ_PATHS": "${OBSIDIAN_READ_PATHS}",
         "OBSIDIAN_WRITE_PATHS": "${OBSIDIAN_WRITE_PATHS}",
         "OBSIDIAN_READ_ONLY": "${OBSIDIAN_READ_ONLY}",
@@ -72,9 +75,30 @@
       "required": false,
       "default": ""
     },
+    "OBSIDIAN_CLI_PATH": {
+      "title": "Obsidian CLI Path",
+      "description": "Obsidian CLI executable used for native file/folder structure operations. Default: obsidian.",
+      "type": "string",
+      "required": false,
+      "default": ""
+    },
+    "OBSIDIAN_VAULT_NAME": {
+      "title": "Obsidian Vault Name",
+      "description": "Optional exact vault name used by Obsidian CLI structure operations. Unset uses the active vault.",
+      "type": "string",
+      "required": false,
+      "default": ""
+    },
     "OBSIDIAN_ENABLE_COMMANDS": {
       "title": "Enable Commands",
       "description": "Opt-in flag for the command-palette pair (obsidian_list_commands + obsidian_execute_command). Off by default.",
+      "type": "string",
+      "required": false,
+      "default": ""
+    },
+    "OBSIDIAN_ENABLE_DELETE": {
+      "title": "Enable Permanent Delete",
+      "description": "Opt-in flag for obsidian_delete_note and obsidian_delete_folder. Off by default.",
       "type": "string",
       "required": false,
       "default": ""

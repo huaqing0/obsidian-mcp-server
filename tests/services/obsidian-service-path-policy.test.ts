@@ -106,6 +106,26 @@ describe('read tools — assertReadable before upstream', () => {
     expect(upstreamHits).toBe(0);
   });
 
+  it('requires write permission when openInUi may create a missing file', async () => {
+    const svc = buildService({ readPaths: ['public'], writePaths: ['projects'] });
+    await expect(
+      svc.openInUi(ctx, 'public/new.md', { createIfMissing: true }),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Forbidden,
+      data: { reason: 'path_forbidden', subreason: 'outside_write_paths' },
+    });
+    expect(upstreamHits).toBe(0);
+  });
+
+  it('keeps opening an existing readable file without write permission', async () => {
+    const replies = new Map<string, () => MockResponse>([
+      ['/open/public/existing.md', () => mockResponse('', { status: 200 })],
+    ]);
+    const svc = buildService({ readPaths: ['public'], writePaths: ['projects'] }, replies);
+    await svc.openInUi(ctx, 'public/existing.md');
+    expect(upstreamHits).toBe(1);
+  });
+
   it('listFiles allows the vault root regardless of readPaths', async () => {
     const replies = new Map<string, () => MockResponse>([
       [

@@ -5,6 +5,10 @@
  * @module services/obsidian/obsidian-service
  */
 
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, posix } from 'node:path';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import {
   conflict,
@@ -12,6 +16,7 @@ import {
   JsonRpcErrorCode,
   McpError,
   notFound,
+  serializationError,
   serviceUnavailable,
   unauthorized,
   validationError,
@@ -19,10 +24,29 @@ import {
 import { httpStatusToErrorCode, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { Agent, type Dispatcher, type RequestInit, fetch as undiciFetch } from 'undici';
 import { getServerConfig, type ServerConfig } from '@/config/server-config.js';
+import {
+  buildExcalidrawExpression,
+  type ExcalidrawRuntimeOperation,
+} from './excalidraw-runtime.js';
 import { PathPolicy } from './path-policy.js';
 import type {
+  CreateVaultFolderResult,
+  DeleteVaultFolderResult,
   DocumentMap,
+  DrawingAddResult,
+  DrawingCreateResult,
+  DrawingDeleteResult,
+  DrawingElementInput,
+  DrawingElementPatch,
+  DrawingExportResult,
+  DrawingFocusResult,
+  DrawingLayoutResult,
+  DrawingLinkResult,
+  DrawingSceneResult,
+  DrawingUpdateResult,
+  DrawingValidationResult,
   FileListing,
+  MoveVaultPathResult,
   NoteJson,
   NoteTarget,
   ObsidianCommand,
@@ -31,8 +55,17 @@ import type {
   PatchHeaders,
   StructuredSearchHit,
   TextSearchHit,
+  VaultPathInfo,
   VaultStatus,
+  WorkspaceCaptureResult,
+  WorkspaceControlInput,
+  WorkspaceControlResult,
+  WorkspaceState,
 } from './types.js';
+import {
+  buildWorkspaceControlExpression,
+  buildWorkspaceInspectExpression,
+} from './workspace-runtime.js';
 
 type UndiciResponse = Awaited<ReturnType<typeof undiciFetch>>;
 
@@ -46,6 +79,36 @@ export type ObsidianFetch = (
   url: string,
   init: RequestInit & { dispatcher?: Dispatcher; signal?: AbortSignal },
 ) => Promise<UndiciResponse>;
+
+export interface ObsidianCliExecution {
+  stderr: string;
+  stdout: string;
+}
+
+export type ObsidianCliRunner = (
+  command: string,
+  args: readonly string[],
+  options: { signal: AbortSignal; timeoutMs: number },
+) => Promise<ObsidianCliExecution>;
+
+const CLI_RESULT_MARKER = '__OBSIDIAN_MCP_RESULT__';
+const CLI_MAX_BUFFER_BYTES = 1024 * 1024;
+
+type DrawingRuntimeResult<T extends object> = ({ status: 'ok' } & T) | DrawingRuntimeFailure;
+
+interface DrawingRuntimeFailure {
+  actualElementCount?: number;
+  expectedElementCount?: number;
+  message?: string;
+  missing?: string[];
+  missingSemanticIds?: string[];
+  operation?: string;
+  outputPath?: string;
+  path?: string;
+  semanticId?: string;
+  status: string;
+  unsupportedFields?: string[];
+}
 
 interface UpstreamErrorBody {
   errorCode?: number;
@@ -76,6 +139,19 @@ interface RawSimpleSearchHit {
 interface RawStructuredSearchHit {
   filename: string;
   result: unknown;
+}
+
+type RawHeadingTree = Record<string, unknown>;
+
+/**
+ * Local REST API v4 returned document-map headings as a flat string array.
+ * v5 returns a nested object tree instead. Keep the public MCP shape stable
+ * while accepting both upstream representations.
+ */
+interface RawDocumentMap {
+  blocks: string[];
+  frontmatterFields: string[];
+  headings: string[] | RawHeadingTree;
 }
 
 /**
@@ -134,6 +210,7 @@ export class ObsidianService {
   readonly #config: ServerConfig;
   readonly #dispatcher: Dispatcher;
   readonly #fetch: ObsidianFetch;
+  readonly #cliRunner: ObsidianCliRunner;
   readonly #policy: PathPolicy;
   readonly #omnisearchUrl: string;
 
@@ -141,9 +218,15 @@ export class ObsidianService {
    * @param config - Validated server config (api key, base URL, TLS, timeouts).
    * @param fetchImpl - Optional fetch override for tests. Defaults to undici's
    *   `fetch`, which honors the constructed TLS dispatcher in production.
+   * @param cliRunner - Optional shell-free Obsidian CLI runner for tests.
    */
-  constructor(config: ServerConfig, fetchImpl?: ObsidianFetch) {
+  constructor(
+    config: ServerConfig,
+    fetchImpl?: ObsidianFetch,
+    cliRunner: ObsidianCliRunner = runObsidianCli,
+  ) {
     this.#config = config;
+    this.#cliRunner = cliRunner;
     this.#policy = new PathPolicy(config);
     this.#omnisearchUrl = deriveOmnisearchUrl(config);
     /**
@@ -335,6 +418,471 @@ export class ObsidianService {
     const safe = await this.#gateAsWrite(ctx, target);
     const url = this.#targetToPath(safe);
     await this.#request(ctx, url, { method: 'DELETE' });
+  }
+
+  // ── Vault structure (native Obsidian file manager via CLI) ──────────────
+
+  async getVaultPathInfo(ctx: Context, rawPath: string): Promise<VaultPathInfo> {
+    const path = normalizeVaultRelativePath(rawPath);
+    this.#policy.assertReadable(path);
+    const result = await this.#evalObsidian<{
+      exists: boolean;
+      fileCount: number;
+      folderCount: number;
+      path: string;
+      type?: 'file' | 'folder';
+    }>(
+      ctx,
+      `(() => {
+        const path = ${JSON.stringify(path)};
+        const entry = app.vault.getAbstractFileByPath(path);
+        if (!entry) return { exists: false, path, fileCount: 0, folderCount: 0 };
+        const type = Array.isArray(entry.children) ? 'folder' : 'file';
+        if (type === 'file') return { exists: true, path, type, fileCount: 1, folderCount: 0 };
+        let fileCount = 0;
+        let folderCount = 0;
+        const stack = [...entry.children];
+        while (stack.length > 0) {
+          const child = stack.pop();
+          if (Array.isArray(child.children)) {
+            folderCount += 1;
+            stack.push(...child.children);
+          } else {
+            fileCount += 1;
+          }
+        }
+        return { exists: true, path, type, fileCount, folderCount };
+      })()`,
+    );
+    return result;
+  }
+
+  async createFolder(ctx: Context, rawPath: string): Promise<CreateVaultFolderResult> {
+    const path = normalizeVaultRelativePath(rawPath);
+    this.#policy.assertWritable(path);
+    const result = await this.#evalObsidian<
+      | { status: 'ok'; path: string; created: boolean; createdFolderCount: number }
+      | { status: 'folder_create_failed'; path: string; createdFolderCount: number }
+      | { status: 'path_is_file'; path: string }
+    >(
+      ctx,
+      `(async () => {
+        const path = ${JSON.stringify(path)};
+        const sleep = (durationInMs) => new Promise((resolve) => setTimeout(resolve, durationInMs));
+        const existsOnAdapter = async (candidatePath) => {
+          if (app.vault.adapter && typeof app.vault.adapter.exists === 'function') {
+            return await app.vault.adapter.exists(candidatePath);
+          }
+          return Boolean(app.vault.getAbstractFileByPath(candidatePath));
+        };
+        const segments = path.split('/');
+        let current = '';
+        let createdFolderCount = 0;
+        for (const segment of segments) {
+          current = current ? current + '/' + segment : segment;
+          const existing = app.vault.getAbstractFileByPath(current);
+          if (existing) {
+            if (!Array.isArray(existing.children)) return { status: 'path_is_file', path: current };
+            if (await existsOnAdapter(current)) continue;
+            if (app.vault.adapter && typeof app.vault.adapter.mkdir === 'function') {
+              await app.vault.adapter.mkdir(current);
+              createdFolderCount += 1;
+              continue;
+            }
+          }
+          await app.vault.createFolder(current);
+          createdFolderCount += 1;
+        }
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          const verified = app.vault.getAbstractFileByPath(path);
+          if (verified && Array.isArray(verified.children) && await existsOnAdapter(path)) {
+            return { status: 'ok', path, created: createdFolderCount > 0, createdFolderCount };
+          }
+          await sleep(25);
+        }
+        return { status: 'folder_create_failed', path, createdFolderCount };
+      })()`,
+    );
+    if (result.status === 'path_is_file') {
+      throw conflict(`Cannot create folder because '${result.path}' is an existing file.`, {
+        path: result.path,
+        reason: 'path_is_file',
+        ...ctx.recoveryFor('path_is_file'),
+      });
+    }
+    if (result.status === 'folder_create_failed') {
+      throw serviceUnavailable(`Obsidian did not persist the folder '${result.path}'.`, {
+        path: result.path,
+        reason: 'folder_create_failed',
+        createdFolderCount: result.createdFolderCount,
+        ...ctx.recoveryFor('folder_create_failed'),
+      });
+    }
+    return {
+      path: result.path,
+      created: result.created,
+      createdFolderCount: result.createdFolderCount,
+    };
+  }
+
+  async movePath(
+    ctx: Context,
+    rawSource: string,
+    rawDestination: string,
+    allowOverwrite = false,
+  ): Promise<MoveVaultPathResult> {
+    const source = normalizeVaultRelativePath(rawSource);
+    const destinationInput = normalizeVaultRelativePath(rawDestination);
+    const preserveName = /[/\\]\s*$/.test(rawDestination);
+    const destination = preserveName
+      ? posix.join(destinationInput, posix.basename(source))
+      : destinationInput;
+    this.#policy.assertWritable(source);
+    this.#policy.assertWritable(destination);
+
+    const result = await this.#evalObsidian<
+      | {
+          status: 'ok';
+          oldPath: string;
+          newPath: string;
+          type: 'file' | 'folder';
+          moved: boolean;
+          overwritten: boolean;
+          createdParentFolders: number;
+        }
+      | { status: 'source_missing'; path: string }
+      | { status: 'destination_exists'; path: string; destinationType: 'file' | 'folder' }
+      | { status: 'invalid_descendant'; path: string }
+      | { status: 'parent_is_file'; path: string }
+      | { status: 'folder_overwrite_unsupported'; path: string }
+    >(
+      ctx,
+      `(async () => {
+        const sourcePath = ${JSON.stringify(source)};
+        const destinationPath = ${JSON.stringify(destination)};
+        const allowOverwrite = ${JSON.stringify(allowOverwrite)};
+        const source = app.vault.getAbstractFileByPath(sourcePath);
+        if (!source) return { status: 'source_missing', path: sourcePath };
+        const type = Array.isArray(source.children) ? 'folder' : 'file';
+        if (sourcePath === destinationPath) {
+          return { status: 'ok', oldPath: sourcePath, newPath: destinationPath, type, moved: false, overwritten: false, createdParentFolders: 0 };
+        }
+        if (type === 'folder' && destinationPath.startsWith(sourcePath + '/')) {
+          return { status: 'invalid_descendant', path: destinationPath };
+        }
+
+        const parent = destinationPath.includes('/')
+          ? destinationPath.slice(0, destinationPath.lastIndexOf('/'))
+          : '';
+        const missingParents = [];
+        if (parent) {
+          const segments = parent.split('/');
+          let current = '';
+          for (const segment of segments) {
+            current = current ? current + '/' + segment : segment;
+            const existingParent = app.vault.getAbstractFileByPath(current);
+            if (existingParent && !Array.isArray(existingParent.children)) {
+              return { status: 'parent_is_file', path: current };
+            }
+            if (!existingParent) missingParents.push(current);
+          }
+        }
+
+        const existingDestination = app.vault.getAbstractFileByPath(destinationPath);
+        let overwritten = false;
+        if (existingDestination) {
+          const destinationType = Array.isArray(existingDestination.children) ? 'folder' : 'file';
+          if (!allowOverwrite) {
+            return { status: 'destination_exists', path: destinationPath, destinationType };
+          }
+          if (type === 'folder' || destinationType === 'folder') {
+            return { status: 'folder_overwrite_unsupported', path: destinationPath };
+          }
+        }
+
+        for (const folderPath of missingParents) await app.vault.createFolder(folderPath);
+        if (existingDestination) {
+          await app.vault.delete(existingDestination, true);
+          overwritten = true;
+        }
+        await app.fileManager.renameFile(source, destinationPath);
+        return {
+          status: 'ok',
+          oldPath: sourcePath,
+          newPath: destinationPath,
+          type,
+          moved: true,
+          overwritten,
+          createdParentFolders: missingParents.length,
+        };
+      })()`,
+    );
+
+    switch (result.status) {
+      case 'ok':
+        return {
+          oldPath: result.oldPath,
+          newPath: result.newPath,
+          type: result.type,
+          moved: result.moved,
+          overwritten: result.overwritten,
+          createdParentFolders: result.createdParentFolders,
+        };
+      case 'source_missing':
+        throw notFound(`Vault path not found: '${result.path}'.`, {
+          path: result.path,
+          reason: 'source_missing',
+          ...ctx.recoveryFor('source_missing'),
+        });
+      case 'destination_exists':
+        throw conflict(
+          `Destination already exists: '${result.path}' (${result.destinationType}).`,
+          {
+            path: result.path,
+            destinationType: result.destinationType,
+            reason: 'destination_exists',
+            ...ctx.recoveryFor('destination_exists'),
+          },
+        );
+      case 'invalid_descendant':
+        throw validationError(`Cannot move a folder into its own descendant: '${result.path}'.`, {
+          path: result.path,
+          reason: 'invalid_move',
+          ...ctx.recoveryFor('invalid_move'),
+        });
+      case 'parent_is_file':
+        throw conflict(`Destination parent is an existing file: '${result.path}'.`, {
+          path: result.path,
+          reason: 'parent_is_file',
+          ...ctx.recoveryFor('parent_is_file'),
+        });
+      case 'folder_overwrite_unsupported':
+        throw conflict(
+          `Folder overwrite is not implicit for '${result.path}'. Delete or move the existing folder first, then retry.`,
+          {
+            path: result.path,
+            reason: 'folder_overwrite_unsupported',
+            ...ctx.recoveryFor('folder_overwrite_unsupported'),
+          },
+        );
+    }
+  }
+
+  async deleteFolder(
+    ctx: Context,
+    rawPath: string,
+    permanent = false,
+  ): Promise<DeleteVaultFolderResult> {
+    const path = normalizeVaultRelativePath(rawPath);
+    this.#policy.assertWritable(path);
+    const result = await this.#evalObsidian<
+      | {
+          status: 'ok';
+          path: string;
+          deletionMode: 'local-trash' | 'permanent' | 'system-trash';
+          fileCount: number;
+          folderCount: number;
+        }
+      | { status: 'folder_missing'; path: string }
+      | { status: 'path_is_file'; path: string }
+    >(
+      ctx,
+      `(async () => {
+        const path = ${JSON.stringify(path)};
+        const permanent = ${JSON.stringify(permanent)};
+        const entry = app.vault.getAbstractFileByPath(path);
+        if (!entry) return { status: 'folder_missing', path };
+        if (!Array.isArray(entry.children)) return { status: 'path_is_file', path };
+        let fileCount = 0;
+        let folderCount = 0;
+        const stack = [...entry.children];
+        while (stack.length > 0) {
+          const child = stack.pop();
+          if (Array.isArray(child.children)) {
+            folderCount += 1;
+            stack.push(...child.children);
+          } else {
+            fileCount += 1;
+          }
+        }
+        let deletionMode = 'permanent';
+        if (permanent) {
+          await app.vault.delete(entry, true);
+        } else {
+          const trashOption = app.vault.getConfig('trashOption');
+          deletionMode = trashOption === 'system'
+            ? 'system-trash'
+            : trashOption === 'local'
+              ? 'local-trash'
+              : 'permanent';
+          await app.fileManager.trashFile(entry);
+        }
+        return { status: 'ok', path, deletionMode, fileCount, folderCount };
+      })()`,
+    );
+    if (result.status === 'folder_missing') {
+      throw notFound(`Folder not found: '${result.path}'.`, {
+        path: result.path,
+        reason: 'folder_missing',
+        ...ctx.recoveryFor('folder_missing'),
+      });
+    }
+    if (result.status === 'path_is_file') {
+      throw validationError(`'${result.path}' is a file, not a folder.`, {
+        path: result.path,
+        reason: 'path_is_file',
+        ...ctx.recoveryFor('path_is_file'),
+      });
+    }
+    return {
+      path: result.path,
+      deleted: true,
+      deletionMode: result.deletionMode,
+      fileCount: result.fileCount,
+      folderCount: result.folderCount,
+    };
+  }
+
+  // ── Excalidraw drawings (native Automation API via Obsidian CLI) ────────
+
+  async createDrawing(
+    ctx: Context,
+    rawPath: string,
+    elements: DrawingElementInput[],
+    options: { backgroundColor: string; theme: 'light' | 'dark' },
+  ): Promise<DrawingCreateResult> {
+    const path = normalizeDrawingPath(rawPath);
+    this.#policy.assertWritable(path);
+    return await this.#runDrawingOperation<DrawingCreateResult>(ctx, 'create', {
+      path,
+      elements,
+      ...options,
+    });
+  }
+
+  async getDrawingScene(ctx: Context, rawPath: string): Promise<DrawingSceneResult> {
+    const path = normalizeDrawingPath(rawPath);
+    this.#policy.assertReadable(path);
+    return await this.#runDrawingOperation<DrawingSceneResult>(ctx, 'get-scene', { path });
+  }
+
+  async addDrawingElements(
+    ctx: Context,
+    rawPath: string,
+    elements: DrawingElementInput[],
+  ): Promise<DrawingAddResult> {
+    const path = normalizeDrawingPath(rawPath);
+    this.#policy.assertWritable(path);
+    return await this.#runDrawingOperation<DrawingAddResult>(ctx, 'add', { path, elements });
+  }
+
+  async updateDrawingElements(
+    ctx: Context,
+    rawPath: string,
+    patches: DrawingElementPatch[],
+  ): Promise<DrawingUpdateResult> {
+    const path = normalizeDrawingPath(rawPath);
+    this.#policy.assertWritable(path);
+    return await this.#runDrawingOperation<DrawingUpdateResult>(ctx, 'update', { path, patches });
+  }
+
+  async linkDrawingElement(
+    ctx: Context,
+    rawPath: string,
+    semanticId: string,
+    link: string,
+  ): Promise<DrawingLinkResult> {
+    const path = normalizeDrawingPath(rawPath);
+    this.#policy.assertWritable(path);
+    return await this.#runDrawingOperation<DrawingLinkResult>(ctx, 'link', {
+      path,
+      semanticId,
+      link,
+    });
+  }
+
+  async focusDrawingElements(
+    ctx: Context,
+    rawPath: string,
+    semanticIds: string[],
+    options: {
+      dimOpacity: number;
+      dimUnfocused: boolean;
+      margin: number;
+      mode: 'focus' | 'restore-overview';
+      selectElements: boolean;
+    },
+  ): Promise<DrawingFocusResult> {
+    const path = normalizeDrawingPath(rawPath);
+    this.#policy.assertReadable(path);
+    return await this.#runDrawingOperation<DrawingFocusResult>(ctx, 'focus', {
+      path,
+      semanticIds,
+      ...options,
+    });
+  }
+
+  async deleteDrawingElements(
+    ctx: Context,
+    rawPath: string,
+    semanticIds: string[],
+    cascadeRelations: boolean,
+  ): Promise<DrawingDeleteResult> {
+    const path = normalizeDrawingPath(rawPath);
+    this.#policy.assertWritable(path);
+    return await this.#runDrawingOperation<DrawingDeleteResult>(ctx, 'delete', {
+      path,
+      semanticIds,
+      cascadeRelations,
+    });
+  }
+
+  async layoutDrawing(
+    ctx: Context,
+    rawPath: string,
+    options: {
+      direction: 'left-to-right' | 'top-to-bottom';
+      framePadding: number;
+      horizontalGap: number;
+      verticalGap: number;
+    },
+  ): Promise<DrawingLayoutResult> {
+    const path = normalizeDrawingPath(rawPath);
+    this.#policy.assertWritable(path);
+    return await this.#runDrawingOperation<DrawingLayoutResult>(ctx, 'layout', {
+      path,
+      ...options,
+    });
+  }
+
+  async validateDrawing(ctx: Context, rawPath: string): Promise<DrawingValidationResult> {
+    const path = normalizeDrawingPath(rawPath);
+    this.#policy.assertReadable(path);
+    return await this.#runDrawingOperation<DrawingValidationResult>(ctx, 'validate', { path });
+  }
+
+  async exportDrawing(
+    ctx: Context,
+    rawPath: string,
+    rawOutputPath: string,
+    options: {
+      includeImage: boolean;
+      maxInlineBytes: number;
+      overwrite: boolean;
+      padding: number;
+      scale: number;
+      theme: 'light' | 'dark';
+    },
+  ): Promise<DrawingExportResult> {
+    const path = normalizeDrawingPath(rawPath);
+    const outputPath = normalizePngPath(rawOutputPath);
+    this.#policy.assertReadable(path);
+    this.#policy.assertWritable(outputPath);
+    return await this.#runDrawingOperation<DrawingExportResult>(ctx, 'export', {
+      path,
+      outputPath,
+      ...options,
+    });
   }
 
   /**
@@ -583,7 +1131,228 @@ export class ObsidianService {
     });
   }
 
+  async inspectWorkspace(ctx: Context): Promise<WorkspaceState> {
+    const workspace = await this.#evalObsidian<WorkspaceState>(
+      ctx,
+      buildWorkspaceInspectExpression(),
+    );
+    return this.#filterWorkspaceState(workspace);
+  }
+
+  async controlWorkspace(
+    ctx: Context,
+    input: WorkspaceControlInput,
+  ): Promise<WorkspaceControlResult> {
+    if ('leafId' in input) {
+      const before = await this.inspectWorkspace(ctx);
+      if (!before.leaves.some((leaf) => leaf.id === input.leafId)) {
+        throw notFound(`Workspace leaf '${input.leafId}' is not available.`, {
+          reason: 'workspace_leaf_missing',
+          leafId: input.leafId,
+          ...ctx.recoveryFor('workspace_leaf_missing'),
+        });
+      }
+    }
+
+    const result = await this.#evalObsidian<
+      | ({ status: 'ok' } & WorkspaceControlResult)
+      | { status: 'leaf_missing'; leafId: string }
+      | { status: 'leaf_not_markdown'; leafId: string; viewType: string }
+      | { status: 'search_unavailable' }
+      | { status: 'action_failed'; action: string }
+    >(ctx, buildWorkspaceControlExpression(input));
+
+    if (result.status === 'leaf_missing') {
+      throw notFound(`Workspace leaf '${result.leafId}' no longer exists.`, {
+        reason: 'workspace_leaf_missing',
+        leafId: result.leafId,
+        ...ctx.recoveryFor('workspace_leaf_missing'),
+      });
+    }
+    if (result.status === 'leaf_not_markdown') {
+      throw validationError(
+        `Workspace leaf '${result.leafId}' is '${result.viewType}', not a Markdown editor.`,
+        {
+          reason: 'workspace_leaf_not_markdown',
+          leafId: result.leafId,
+          viewType: result.viewType,
+          ...ctx.recoveryFor('workspace_leaf_not_markdown'),
+        },
+      );
+    }
+    if (result.status === 'search_unavailable' || result.status === 'action_failed') {
+      throw serviceUnavailable(`Obsidian could not perform workspace action '${input.action}'.`, {
+        reason: 'workspace_action_failed',
+        action: input.action,
+        ...ctx.recoveryFor('workspace_action_failed'),
+      });
+    }
+
+    return {
+      action: result.action,
+      changed: result.changed,
+      workspace: this.#filterWorkspaceState(result.workspace),
+    };
+  }
+
+  async captureWorkspace(
+    ctx: Context,
+    opts: { maxInlineBytes: number },
+  ): Promise<WorkspaceCaptureResult> {
+    if (!this.#policy.isUnrestricted) {
+      throw forbidden(
+        'Whole-window Obsidian capture is unavailable while a vault path scope or read-only mode is active.',
+        {
+          reason: 'ui_capture_forbidden',
+          ...ctx.recoveryFor('ui_capture_forbidden'),
+        },
+      );
+    }
+
+    const directory = await mkdtemp(join(tmpdir(), 'obsidian-mcp-capture-'));
+    const path = join(directory, 'workspace.png');
+    try {
+      await this.#runCli(ctx, ['dev:screenshot', `path=${path}`]);
+      const image = await readFile(path);
+      const dimensions = parsePngDimensions(image);
+      const imageIncluded = image.byteLength <= opts.maxInlineBytes;
+      return {
+        mimeType: 'image/png',
+        widthInPixels: dimensions.widthInPixels,
+        heightInPixels: dimensions.heightInPixels,
+        sizeInBytes: image.byteLength,
+        imageIncluded,
+        ...(imageIncluded ? { imageBase64: image.toString('base64') } : {}),
+      };
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+
   // ── Internals ────────────────────────────────────────────────────────────
+
+  async #runDrawingOperation<T extends object>(
+    ctx: Context,
+    operation: ExcalidrawRuntimeOperation,
+    payload: unknown,
+  ): Promise<T> {
+    const result = await this.#evalObsidian<DrawingRuntimeResult<T>>(
+      ctx,
+      buildExcalidrawExpression(operation, payload),
+    );
+    if (result.status === 'ok') {
+      const { status: _, ...value } = result;
+      return value as T;
+    }
+    const failure = result as DrawingRuntimeFailure;
+
+    const data = (reason: string, extra: Record<string, unknown> = {}) => ({
+      reason,
+      ...(failure.path ? { path: failure.path } : {}),
+      ...extra,
+      ...ctx.recoveryFor(reason),
+    });
+
+    switch (result.status) {
+      case 'plugin_missing':
+      case 'view_unavailable':
+        throw serviceUnavailable(
+          'The Obsidian Excalidraw plugin is not loaded or its drawing view could not be opened.',
+          data('excalidraw_unavailable'),
+        );
+      case 'view_scene_not_ready':
+        throw serviceUnavailable(
+          'The Excalidraw drawing view opened but did not finish loading the persisted scene.',
+          data('excalidraw_unavailable', {
+            actualElementCount: failure.actualElementCount ?? 0,
+            expectedElementCount: failure.expectedElementCount ?? 0,
+          }),
+        );
+      case 'persistence_verification_failed':
+        throw serviceUnavailable(
+          'The Excalidraw mutation did not persist to the drawing file.',
+          data('excalidraw_runtime_failed', {
+            actualElementCount: failure.actualElementCount ?? 0,
+          }),
+        );
+      case 'view_mutation_verification_failed':
+        throw serviceUnavailable(
+          'The Excalidraw live view did not apply the requested visual focus state.',
+          data('excalidraw_runtime_failed', {
+            actualElementCount: failure.actualElementCount ?? 0,
+          }),
+        );
+      case 'runtime_error':
+        throw serviceUnavailable(
+          'The Excalidraw Automation API operation failed inside Obsidian.',
+          data('excalidraw_runtime_failed', {
+            ...(failure.message ? { detail: failure.message.slice(0, 300) } : {}),
+          }),
+        );
+      case 'focus_unavailable':
+        throw serviceUnavailable(
+          'The Excalidraw view does not expose the element-focus API.',
+          data('excalidraw_unavailable'),
+        );
+      case 'file_missing':
+        throw notFound(
+          `Excalidraw drawing not found: '${failure.path ?? '(unknown)'}'.`,
+          data('drawing_missing'),
+        );
+      case 'file_exists':
+        throw conflict(
+          `Excalidraw drawing already exists: '${failure.path ?? '(unknown)'}'.`,
+          data('drawing_exists'),
+        );
+      case 'not_drawing':
+      case 'invalid_drawing':
+        throw validationError(
+          `'${failure.path ?? '(unknown)'}' is not a valid Excalidraw drawing.`,
+          data('invalid_drawing'),
+        );
+      case 'duplicate_semantic_id':
+        throw validationError(
+          `Duplicate drawing semantic ID: '${failure.semanticId ?? '(unknown)'}'.`,
+          data('duplicate_semantic_id', { semanticId: failure.semanticId }),
+        );
+      case 'missing_reference':
+        throw validationError(
+          `Drawing element '${failure.semanticId ?? '(unknown)'}' references missing semantic IDs.`,
+          data('missing_reference', {
+            semanticId: failure.semanticId,
+            missingSemanticIds: failure.missing ?? [],
+          }),
+        );
+      case 'semantic_not_found':
+        throw notFound(
+          'One or more drawing semantic IDs were not found.',
+          data('semantic_not_found', { missingSemanticIds: failure.missingSemanticIds ?? [] }),
+        );
+      case 'unsupported_patch':
+        throw validationError(
+          `Drawing element '${failure.semanticId ?? '(unknown)'}' does not support one or more requested fields.`,
+          data('unsupported_patch', {
+            semanticId: failure.semanticId,
+            unsupportedFields: failure.unsupportedFields ?? [],
+          }),
+        );
+      case 'output_exists':
+        throw conflict(
+          `Preview output already exists: '${failure.outputPath ?? '(unknown)'}'.`,
+          data('output_exists', { outputPath: failure.outputPath }),
+        );
+      case 'relation_create_failed':
+        throw validationError(
+          `Excalidraw could not connect relation '${failure.semanticId ?? '(unknown)'}'.`,
+          data('relation_create_failed', { semanticId: failure.semanticId }),
+        );
+      default:
+        throw serviceUnavailable(
+          `Unsupported Excalidraw runtime result '${result.status}'.`,
+          data('excalidraw_runtime_failed', { operation: failure.operation ?? operation }),
+        );
+    }
+  }
 
   /**
    * Resolve a write target to a gated path target. For path inputs, gates
@@ -627,7 +1396,93 @@ export class ObsidianService {
       },
       noteRead: true,
     });
-    return (await res.json()) as DocumentMap;
+    const map = (await res.json()) as RawDocumentMap;
+    return {
+      blocks: map.blocks,
+      frontmatterFields: map.frontmatterFields,
+      headings: Array.isArray(map.headings) ? map.headings : flattenHeadingTree(map.headings),
+    };
+  }
+
+  async #evalObsidian<T>(ctx: Context, expression: string): Promise<T> {
+    const code = `(async () => ${JSON.stringify(CLI_RESULT_MARKER)} + JSON.stringify(await (${expression})))()`;
+    const args = [
+      ...(this.#config.vaultName ? [`vault=${this.#config.vaultName}`] : []),
+      'eval',
+      `code=${code}`,
+    ];
+    const execution = await this.#runCli(ctx, args);
+    const combined = `${execution.stdout}\n${execution.stderr}`;
+    const markerIndex = combined.indexOf(CLI_RESULT_MARKER);
+    if (markerIndex < 0) {
+      throw serializationError('Obsidian CLI returned no structured result marker.', {
+        reason: 'cli_response_invalid',
+        ...ctx.recoveryFor('cli_response_invalid'),
+      });
+    }
+    const jsonLine = combined
+      .slice(markerIndex + CLI_RESULT_MARKER.length)
+      .split(/\r?\n/, 1)[0]
+      ?.trim();
+    if (!jsonLine) {
+      throw serializationError('Obsidian CLI returned an empty structured result.', {
+        reason: 'cli_response_invalid',
+        ...ctx.recoveryFor('cli_response_invalid'),
+      });
+    }
+    try {
+      return JSON.parse(jsonLine) as T;
+    } catch (err) {
+      throw serializationError(
+        'Obsidian CLI returned malformed structured output.',
+        {
+          reason: 'cli_response_invalid',
+          ...ctx.recoveryFor('cli_response_invalid'),
+        },
+        { cause: err },
+      );
+    }
+  }
+
+  async #runCli(ctx: Context, args: readonly string[]): Promise<ObsidianCliExecution> {
+    const scopedArgs = [
+      ...(this.#config.vaultName && !args.some((arg) => arg.startsWith('vault='))
+        ? [`vault=${this.#config.vaultName}`]
+        : []),
+      ...args,
+    ];
+    try {
+      return await this.#cliRunner(this.#config.cliPath, scopedArgs, {
+        signal: ctx.signal,
+        timeoutMs: this.#config.requestTimeoutMs,
+      });
+    } catch (err) {
+      throw serviceUnavailable(
+        'Obsidian CLI could not execute the requested vault operation. Confirm Obsidian is open and OBSIDIAN_CLI_PATH / OBSIDIAN_VAULT_NAME are correct.',
+        {
+          reason: 'cli_unavailable',
+          cliPath: this.#config.cliPath,
+          ...(this.#config.vaultName ? { vaultName: this.#config.vaultName } : {}),
+          ...ctx.recoveryFor('cli_unavailable'),
+        },
+        { cause: err },
+      );
+    }
+  }
+
+  #filterWorkspaceState(workspace: WorkspaceState): WorkspaceState {
+    const leaves = workspace.leaves.filter(
+      (leaf) => !leaf.filePath || this.#policy.isReadable(leaf.filePath),
+    );
+    const active = leaves.find((leaf) => leaf.active);
+    return {
+      ...(active ? { activeLeafId: active.id } : {}),
+      ...(active?.filePath ? { activeFilePath: active.filePath } : {}),
+      leftSidebarVisible: workspace.leftSidebarVisible,
+      rightSidebarVisible: workspace.rightSidebarVisible,
+      leafCount: leaves.length,
+      leaves,
+    };
   }
 
   /**
@@ -992,6 +1847,118 @@ export class ObsidianService {
       return '';
     }
   }
+}
+
+function runObsidianCli(
+  command: string,
+  args: readonly string[],
+  options: { signal: AbortSignal; timeoutMs: number },
+): Promise<ObsidianCliExecution> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      command,
+      [...args],
+      {
+        encoding: 'utf8',
+        maxBuffer: CLI_MAX_BUFFER_BYTES,
+        signal: options.signal,
+        timeout: options.timeoutMs,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve({ stdout, stderr });
+      },
+    );
+  });
+}
+
+function parsePngDimensions(image: Buffer): {
+  heightInPixels: number;
+  widthInPixels: number;
+} {
+  const signature = '89504e470d0a1a0a';
+  if (image.byteLength < 24 || image.subarray(0, 8).toString('hex') !== signature) {
+    throw serializationError('Obsidian CLI screenshot was not a valid PNG image.', {
+      reason: 'ui_capture_invalid',
+    });
+  }
+  const widthInPixels = image.readUInt32BE(16);
+  const heightInPixels = image.readUInt32BE(20);
+  if (widthInPixels < 1 || heightInPixels < 1) {
+    throw serializationError('Obsidian CLI screenshot reported invalid image dimensions.', {
+      reason: 'ui_capture_invalid',
+    });
+  }
+  return { widthInPixels, heightInPixels };
+}
+
+/** Flatten Local REST API v5's heading tree into PATCH-addressable paths. */
+function flattenHeadingTree(tree: RawHeadingTree, parents: string[] = []): string[] {
+  const headings: string[] = [];
+  for (const [heading, children] of Object.entries(tree)) {
+    const path = [...parents, heading];
+    headings.push(path.join('::'));
+    if (children && typeof children === 'object' && !Array.isArray(children)) {
+      headings.push(...flattenHeadingTree(children as RawHeadingTree, path));
+    }
+  }
+  return headings;
+}
+
+export function normalizeVaultRelativePath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    throw validationError('Vault path must not be empty.', {
+      path: rawPath,
+      reason: 'invalid_path',
+    });
+  }
+  if (trimmed.includes('\0')) {
+    throw validationError('Vault path must not contain NUL bytes.', {
+      path: rawPath,
+      reason: 'invalid_path',
+    });
+  }
+  const separatorsNormalized = trimmed.replace(/\\/g, '/');
+  if (separatorsNormalized.startsWith('/') || /^[A-Za-z]:\//.test(separatorsNormalized)) {
+    throw validationError(`Vault path must be relative: '${rawPath}'.`, {
+      path: rawPath,
+      reason: 'invalid_path',
+    });
+  }
+  const segments = separatorsNormalized.split('/').filter((segment) => segment.length > 0);
+  if (segments.length === 0 || segments.some((segment) => segment === '.' || segment === '..')) {
+    throw validationError(`Vault path traversal is not allowed: '${rawPath}'.`, {
+      path: rawPath,
+      reason: 'invalid_path',
+    });
+  }
+  return segments.join('/');
+}
+
+function normalizeDrawingPath(rawPath: string): string {
+  const path = normalizeVaultRelativePath(rawPath);
+  if (!path.toLowerCase().endsWith('.excalidraw.md')) {
+    throw validationError(`Excalidraw drawing path must end with '.excalidraw.md': '${rawPath}'.`, {
+      path,
+      reason: 'invalid_drawing_path',
+    });
+  }
+  return path;
+}
+
+function normalizePngPath(rawPath: string): string {
+  const path = normalizeVaultRelativePath(rawPath);
+  if (!path.toLowerCase().endsWith('.png')) {
+    throw validationError(`Excalidraw preview path must end with '.png': '${rawPath}'.`, {
+      path,
+      reason: 'invalid_preview_path',
+    });
+  }
+  return path;
 }
 
 /**

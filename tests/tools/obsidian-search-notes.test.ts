@@ -347,6 +347,11 @@ describe('obsidian_search_notes / omnisearch (mode-conditional)', () => {
     expect(result.success).toBe(true);
   });
 
+  it('advertises semantic image matches when AI Image Analyzer indexing is enabled', () => {
+    expect(omnisearchTool.description).toContain('visual concepts in images');
+    expect(omnisearchTool.description).toContain('AI Image Analyzer');
+  });
+
   it('normalizes upstream hits (HTML entities decoded, <br>→newline, path→filename, drops vault)', async () => {
     harness
       .current()

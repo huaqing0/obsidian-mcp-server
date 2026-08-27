@@ -277,6 +277,26 @@ async function walkVault(
   try {
     listing = await svc.listFiles(ctx, dir);
   } catch (err) {
+    if (
+      currentDepth === 1 &&
+      dir &&
+      err instanceof McpError &&
+      err.code === JsonRpcErrorCode.NotFound
+    ) {
+      try {
+        const info = await svc.getVaultPathInfo(ctx, dir);
+        if (
+          info.exists &&
+          info.type === 'folder' &&
+          info.fileCount === 0 &&
+          info.folderCount === 0
+        ) {
+          return;
+        }
+      } catch {
+        // Preserve the original listing error when native verification is unavailable.
+      }
+    }
     if (currentDepth > 1 && err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
       ctx.log.warning('Subdirectory disappeared during walk; skipping', { dir });
       return;

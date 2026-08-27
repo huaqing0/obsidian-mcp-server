@@ -36,7 +36,7 @@ export const obsidianGetNote = tool('obsidian_get_note', {
       .boolean()
       .default(false)
       .describe(
-        'When true with `format: "full"`, parses outgoing wiki and markdown link references from the note body. Skipped for other formats.',
+        'When true with `format: "full"`, returns written outgoing references plus Obsidian-resolved outgoing links and backlinks. Skipped for other formats.',
       ),
   }),
   output: z.object({
@@ -77,6 +77,18 @@ export const obsidianGetNote = tool('obsidian_get_note', {
               .optional()
               .describe(
                 'Outgoing link references parsed from the note body. Present when `includeLinks` is true. Vault-internal references only — external URLs (http, mailto, etc.) are filtered out.',
+              ),
+            resolvedOutgoingLinks: z
+              .array(z.string())
+              .optional()
+              .describe(
+                'Vault-relative outgoing link destinations resolved by Obsidian metadata. Present when includeLinks is true.',
+              ),
+            backlinks: z
+              .array(z.string())
+              .optional()
+              .describe(
+                'Vault-relative files that link to this note, resolved by Obsidian metadata. Present when includeLinks is true.',
               ),
           })
           .describe('Full projection — content plus parsed metadata.'),
@@ -210,7 +222,13 @@ export const obsidianGetNote = tool('obsidian_get_note', {
           frontmatter: note.frontmatter,
           tags: note.tags,
           stat: note.stat,
-          ...(input.includeLinks ? { outgoingLinks: parseOutgoingLinks(note.content) } : {}),
+          ...(input.includeLinks
+            ? {
+                outgoingLinks: parseOutgoingLinks(note.content),
+                resolvedOutgoingLinks: note.links ?? [],
+                backlinks: note.backlinks ?? [],
+              }
+            : {}),
         },
       };
     }
@@ -302,6 +320,14 @@ export const obsidianGetNote = tool('obsidian_get_note', {
         for (const l of result.outgoingLinks) {
           lines.push(`- [${l.type}] ${l.target}`);
         }
+      }
+      if (result.resolvedOutgoingLinks) {
+        lines.push('', `**Resolved outgoing links (${result.resolvedOutgoingLinks.length})**`);
+        for (const path of result.resolvedOutgoingLinks) lines.push(`- ${path}`);
+      }
+      if (result.backlinks) {
+        lines.push('', `**Backlinks (${result.backlinks.length})**`);
+        for (const path of result.backlinks) lines.push(`- ${path}`);
       }
       lines.push('', '**Content**', result.content);
       return [{ type: 'text', text: lines.join('\n') }];

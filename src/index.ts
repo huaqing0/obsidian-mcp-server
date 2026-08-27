@@ -16,6 +16,7 @@ import { allResourceDefinitions } from '@/mcp-server/resources/definitions/index
 import {
   buildSearchNotesTool,
   commandToolDefinitions,
+  destructiveToolDefinitions,
   readToolDefinitions,
   writeToolDefinitions,
 } from '@/mcp-server/tools/definitions/index.js';
@@ -45,7 +46,7 @@ const searchNotesTool = buildSearchNotesTool({ omnisearchReachable });
  */
 function buildInstructions(): string {
   const sections: string[] = [
-    'Use the `obsidian_*` tools to access the Obsidian vault via the Local REST API plugin: search, read, write, and patch notes, including targeted edits to headings, blocks, and YAML frontmatter. Notes are addressed by vault-relative path including the file extension (e.g. `Folder/Note.md`); tags support hierarchical `parent/child` notation, and counts roll up to parents.',
+    'Use the `obsidian_*` tools to access the Obsidian vault: search, read, write, patch, move, rename, create folders, and delete notes/folders, including targeted edits to headings, blocks, and YAML frontmatter. Workspace tools can inspect tabs and panes, control sidebars/splits/editor modes/search, and capture the Obsidian window for visual verification. Native Excalidraw tools can create, inspect, incrementally edit, lay out, validate, render, and embed semantic `.excalidraw.md` drawings when the Obsidian Excalidraw plugin is loaded. Local REST API handles note content; native Obsidian CLI/FileManager handles vault structure so link updates participate. Notes are addressed by vault-relative path including the file extension (e.g. `Folder/Note.md`); tags support hierarchical `parent/child` notation, and counts roll up to parents.',
   ];
   if (config.readOnly) {
     sections.push(
@@ -64,9 +65,14 @@ function buildInstructions(): string {
       'Command-palette tools (`obsidian_list_commands`, `obsidian_execute_command`) are enabled and can fire any Obsidian command. Commands are opaque and may be destructive — prefer dedicated tools when one fits.',
     );
   }
+  if (!config.enableDelete) {
+    sections.push(
+      'Permanent note deletion is disabled (OBSIDIAN_ENABLE_DELETE=false): `obsidian_delete_note` is absent from the callable tool list.',
+    );
+  }
   if (omnisearchReachable) {
     sections.push(
-      '`obsidian_search_notes` includes an `omnisearch` mode: BM25-ranked, typo-tolerant, with PDF/OCR coverage (via the Text Extractor plugin). Results cap at 50 upstream — narrow the query (quoted phrases, `-exclusion`, `path:` / `ext:` filters) to surface more.',
+      '`obsidian_search_notes` includes an `omnisearch` mode: BM25-ranked, typo-tolerant, with PDF/OCR coverage (via Text Extractor) and visual-concept image matches when AI Image Analyzer indexing is enabled. Results cap at 50 upstream — narrow the query (quoted phrases, `-exclusion`, `path:` / `ext:` filters) to surface more.',
     );
   }
   return sections.join('\n\n');
@@ -95,7 +101,27 @@ const commandTools =
         }),
       );
 
-const tools = [...readToolDefinitions, searchNotesTool, ...writeTools, ...commandTools];
+const destructiveTools =
+  config.enableDelete && !config.readOnly
+    ? destructiveToolDefinitions
+    : destructiveToolDefinitions.map((def) =>
+        disabledTool(def, {
+          reason: config.readOnly
+            ? 'Disabled by OBSIDIAN_READ_ONLY=true.'
+            : 'Disabled by default — permanent note deletion requires explicit opt-in.',
+          hint: config.readOnly
+            ? 'Unset OBSIDIAN_READ_ONLY and set OBSIDIAN_ENABLE_DELETE=true to enable permanent deletion.'
+            : 'Set OBSIDIAN_ENABLE_DELETE=true only if permanent note deletion is intentionally required.',
+        }),
+      );
+
+const tools = [
+  ...readToolDefinitions,
+  searchNotesTool,
+  ...writeTools,
+  ...destructiveTools,
+  ...commandTools,
+];
 
 const { services } = await createApp({
   name: 'obsidian-mcp-server',
@@ -118,6 +144,9 @@ const bannerCtx = requestContextService.createRequestContext({
   additionalContext: {
     ...policy.describe(),
     enableCommands: config.enableCommands && !config.readOnly,
+    enableDelete: config.enableDelete && !config.readOnly,
+    cliPath: config.cliPath,
+    vaultName: config.vaultName ?? '(active vault)',
     omnisearchUrl: obsidian.omnisearchUrl,
     omnisearchReachable,
   },

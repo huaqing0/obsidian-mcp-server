@@ -44,10 +44,14 @@ export function makeTestConfig(overrides: Partial<ServerConfig> = {}): ServerCon
     baseUrl: TEST_BASE_URL,
     verifySsl: false,
     requestTimeoutMs: 5_000,
+    cliPath: 'obsidian',
+    vaultName: undefined,
     enableCommands: false,
+    enableDelete: false,
     readPaths: undefined,
     writePaths: undefined,
     readOnly: false,
+    omnisearchUrl: undefined,
     ...overrides,
   };
 }

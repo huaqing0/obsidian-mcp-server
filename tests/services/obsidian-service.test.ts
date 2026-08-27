@@ -147,6 +147,49 @@ function documentMap(headings: string[]): {
   return { headings, blocks: [], frontmatterFields: [] };
 }
 
+describe('ObsidianService.getDocumentMap', () => {
+  it('preserves the flat heading array returned by Local REST API v4', async () => {
+    pool
+      .intercept({ path: '/vault/N.md', method: 'GET' })
+      .reply(
+        200,
+        { blocks: ['block-1'], frontmatterFields: ['status'], headings: ['Top', 'Top::Sub'] },
+        { headers: { 'content-type': 'application/json' } },
+      );
+
+    await expect(service.getDocumentMap(ctx, { type: 'path', path: 'N.md' })).resolves.toEqual({
+      blocks: ['block-1'],
+      frontmatterFields: ['status'],
+      headings: ['Top', 'Top::Sub'],
+    });
+  });
+
+  it('flattens the nested heading tree returned by Local REST API v5', async () => {
+    pool.intercept({ path: '/vault/N.md', method: 'GET' }).reply(
+      200,
+      {
+        version: '1.0',
+        blocks: [],
+        frontmatterFields: ['title'],
+        headings: {
+          Top: {
+            Sub: {},
+            Other: { Deep: {} },
+          },
+          Final: {},
+        },
+      },
+      { headers: { 'content-type': 'application/json' } },
+    );
+
+    await expect(service.getDocumentMap(ctx, { type: 'path', path: 'N.md' })).resolves.toEqual({
+      blocks: [],
+      frontmatterFields: ['title'],
+      headings: ['Top', 'Top::Sub', 'Top::Other', 'Top::Other::Deep', 'Final'],
+    });
+  });
+});
+
 describe('ObsidianService.patchNote header building', () => {
   it('emits Operation, Target-Type, URL-encoded Target, Target-Delimiter, and option flags', async () => {
     let seenHeaders: Record<string, string> = {};

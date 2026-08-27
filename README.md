@@ -1,9 +1,16 @@
 <div align="center">
   <h1>obsidian-mcp-server</h1>
   <p><b>Read, write, search, and surgically edit Obsidian vault notes, tags, and frontmatter via MCP. STDIO or Streamable HTTP.</b>
-  <div>14 Tools • 3 Resources</div>
+  <div>31 Tools • 3 Resources</div>
   </p>
 </div>
+
+> [!NOTE]
+> This repository is the **huaqing0 custom edition**, based on
+> [`cyanheads/obsidian-mcp-server` v3.5.0](https://github.com/cyanheads/obsidian-mcp-server/tree/v3.5.0)
+> under the Apache-2.0 license. It preserves the upstream server and adds the local workspace,
+> vault-structure, and native Excalidraw automation used by this edition. The npm and MCPB install
+> links below still point to the upstream distribution; this custom edition is currently source-only.
 
 <div align="center">
 
@@ -23,23 +30,40 @@
 
 ## Tools
 
-Fourteen tools grouped by shape — readers fetch notes and metadata, writers create or surgically edit content, managers reconcile tags and frontmatter, and a guarded escape hatch dispatches Obsidian command-palette commands.
+Thirty-one tools cover note content, metadata, backlinks, native Excalidraw automation, and complete vault structure management, plus a guarded escape hatch for Obsidian command-palette commands.
 
 | Tool Name | Description |
 |:----------|:------------|
-| `obsidian_get_note` | Read a note as raw content, full structured form (content + frontmatter + tags + stat, with optional outgoing links), structural document map, or a single section. |
+| `obsidian_get_note` | Read a note as raw content, full structured form (content + frontmatter + tags + stat, with optional written links, resolved links, and backlinks), structural document map, or a single section. |
 | `obsidian_list_notes` | List notes and subdirectories under a vault path. Recursive walk (default depth 2, max depth 20; 1000-entry cap) with optional `extension` and `nameRegex` filters. |
 | `obsidian_list_tags` | List vault tags with usage counts, including hierarchical parents. Ordered by count descending and capped at `limit` (default 200, max 10000), with the withheld remainder disclosed. Optional `nameRegex` and `minCount` narrow the set first. |
 | `obsidian_list_commands` | List Obsidian command-palette commands, optionally filtered by `nameRegex` on display name. **Opt-in via `OBSIDIAN_ENABLE_COMMANDS=true`** (paired with `obsidian_execute_command`). |
 | `obsidian_search_notes` | Search the vault by text, JSONLogic, or BM25-ranked Omnisearch (when the plugin is reachable). Results paginate via opaque cursors. |
+| `obsidian_get_scene` | Read compact semantic summaries from a native `.excalidraw.md` scene without returning its full raw JSON. |
+| `obsidian_validate_drawing` | Validate Excalidraw parsing, stable semantic IDs, geometry, and relation references. |
+| `obsidian_create_drawing` | Create a native Excalidraw drawing as one semantic batch of nodes, bound relations, and frames. |
+| `obsidian_add_elements` | Idempotently add semantic nodes, relations, or frames to an existing drawing. |
+| `obsidian_update_elements` | Surgically update managed drawing elements by stable semantic ID. |
+| `obsidian_delete_elements` | Delete selected managed elements while preserving the drawing file and unrelated content. |
+| `obsidian_layout_drawing` | Arrange managed nodes into deterministic relation-depth layers. |
+| `obsidian_link_element` | Attach or replace an Obsidian link on a managed drawing element by stable semantic ID. |
+| `obsidian_focus_elements` | Focus selected semantic elements in the live Excalidraw view and dim or restore surrounding elements. |
+| `obsidian_export_preview` | Render a native Excalidraw drawing to a bounded PNG preview through the plugin export API. |
+| `obsidian_embed_drawing` | Idempotently append a validated Excalidraw wiki-embed to an existing Markdown note. |
 | `obsidian_write_note` | Create a note, replace a single section in place, or — with `overwrite: true` — clobber an existing file. Refuses whole-file writes against an existing path by default. |
 | `obsidian_append_to_note` | Append content to a note. Without `section`, creates the file if missing. With `section`, appends to a specific heading, block, or frontmatter field (file must exist). |
 | `obsidian_patch_note` | Surgical `append` / `prepend` / `replace` against a heading, block reference, or frontmatter field. |
 | `obsidian_replace_in_note` | Search-replace inside a single note, scoped to the body by default. Literal or regex matching with whole-word, whitespace-flexible, and case-sensitivity options; supports capture-group replacement. |
 | `obsidian_manage_frontmatter` | Atomic `get` / `set` / `delete` on a single frontmatter key. |
 | `obsidian_manage_tags` | Add, remove, or list tags. Defaults to the frontmatter `tags:` array; `location: 'inline'` or `'both'` opts into mutating the note body. |
-| `obsidian_delete_note` | Permanently delete a note. Always asks the user to confirm first — the call is answered with a confirmation request and retried with the answer. |
+| `obsidian_create_folder` | Create a vault folder and any missing parent folders through Obsidian. |
+| `obsidian_move_path` | Move or rename a vault file or folder through Obsidian's FileManager so internal links participate in link updates. |
+| `obsidian_delete_note` | Permanently delete a note. Opt-in via `OBSIDIAN_ENABLE_DELETE=true`; always asks the user to confirm before deletion. |
+| `obsidian_delete_folder` | Delete a folder and all descendants through Obsidian trash or permanent deletion. Opt-in via `OBSIDIAN_ENABLE_DELETE=true`; reports the exact blast radius and always asks for confirmation. |
 | `obsidian_open_in_ui` | Open a file in the Obsidian app UI, with `failIfMissing` and `newLeaf` toggles. |
+| `obsidian_inspect_workspace` | Inspect tabs, panes, sidebars, active file, and Markdown editor modes. |
+| `obsidian_control_workspace` | Control sidebars, tabs, splits, leaf focus/close, Markdown editor mode, and built-in search through typed actions. |
+| `obsidian_capture_workspace` | Capture the Obsidian window as a bounded MCP image block for visual verification; denied when folder-scoped permissions are active. |
 | `obsidian_execute_command` | Execute an Obsidian command-palette command by ID. **Opt-in via `OBSIDIAN_ENABLE_COMMANDS=true`.** |
 
 ### `obsidian_get_note`
@@ -47,7 +71,7 @@ Fourteen tools grouped by shape — readers fetch notes and metadata, writers cr
 Read a note in one of four projections, addressed by vault path, the active file, or a periodic note (`daily`, `weekly`, `monthly`, `quarterly`, `yearly`).
 
 - `format: "content"` — raw markdown body
-- `format: "full"` — content, frontmatter, tags, and file metadata; pass `includeLinks: true` to also parse outgoing wiki and markdown link references from the body (vault-internal only — external URLs are filtered)
+- `format: "full"` — content, frontmatter, tags, and file metadata; pass `includeLinks: true` to include written outgoing references plus Obsidian-resolved outgoing links and backlinks (vault-internal only — external URLs are filtered)
 - `format: "document-map"` — catalog of headings, block references, and frontmatter fields
 - `format: "section"` — single heading/block/frontmatter section value (requires `section`); heading sections include the full subtree under that heading
 
@@ -61,7 +85,7 @@ Up to three search modes selected by `mode`:
 
 - `text` — substring match with surrounding context windows. `contextLength` controls characters of context per side of each match (default 100; bump it for more context per hit). Optional `pathPrefix` filter (text mode only — passing `pathPrefix` in any other mode is rejected with `path_prefix_invalid_mode`).
 - `jsonlogic` — JSONLogic tree evaluated against `path`, `content`, `frontmatter.<key>`, `tags`, and `stat.{ctime,mtime,size}`; custom `glob` and `regexp` operators, both taking `[PATTERN, VALUE]` — pattern first, then the field reference: `{"glob": ["Projects/*.md", {"var": "path"}]}`. The reverse order compiles the note's own field as the pattern: `glob` then matches nothing, and `regexp` fails outright on whatever the field parses as. This is also how backlinks are expressed, since there is no dedicated tool or upstream endpoint for them: `{"regexp": ["\\[\\[Target Note(\\||#|\\]\\])", {"var": "content"}]}` returns every note whose body wikilinks `Target Note`.
-- `omnisearch` — BM25-ranked search via the community [Omnisearch](https://github.com/scambier/obsidian-omnisearch) plugin. Supports quoted phrases, `-exclusion`, `path:` / `ext:` filters, typo tolerance, and PDF + OCR coverage (via [Text Extractor](https://github.com/scambier/obsidian-text-extractor)). Only present in the mode enum when the plugin's HTTP server is reachable at startup; the upstream hard-caps results at 50 — narrow the query to surface more (the response carries `truncated: true` when the cap was likely hit).
+- `omnisearch` — BM25-ranked search via the community [Omnisearch](https://github.com/scambier/obsidian-omnisearch) plugin. Supports quoted phrases, `-exclusion`, `path:` / `ext:` filters, typo tolerance, PDF + OCR coverage (via [Text Extractor](https://github.com/scambier/obsidian-text-extractor)), and visual-concept image matches when [AI Image Analyzer](https://github.com/Swaggeroo/obsidian-ai-image-analyzer) indexing is enabled. Only present in the mode enum when the plugin's HTTP server is reachable at startup; the upstream hard-caps results at 50 — narrow the query to surface more (the response carries `truncated: true` when the cap was likely hit).
 
 Results paginate via opaque cursors per the [MCP 2025-11-25 spec](https://modelcontextprotocol.io/specification/2025-11-25/utils/pagination): omit `cursor` for the first page, then pass `nextCursor` from the prior response. Every result carries `totalCount` (post-path-policy, pre-pagination); `nextCursor` is omitted on the last page. Text-mode hits are additionally clipped per file at `maxMatchesPerHit` (default 10) so a single match-heavy note can't blow the response budget — clipped hits carry `truncated: true` and `totalMatches`.
 
@@ -144,9 +168,13 @@ Inline mode reads and writes the note body only — a `#` inside a YAML scalar i
 
 ### `obsidian_delete_note`
 
-Permanently delete a note. The first call answers with a confirmation request rather than a deletion — the prompt includes the file's byte size, so the destructive blast radius is visible before the user confirms — and the tool is retried with the answer. Declining or cancelling fails the call with `cancelled` and issues no `DELETE`; the `destructiveHint` annotation also surfaces the operation in the host's approval flow. The output reports `previousSizeInBytes` (size at the moment of deletion) and `currentSizeInBytes: 0`.
+Permanently delete a note. **Off by default.** Set `OBSIDIAN_ENABLE_DELETE=true` to expose it in `tools/list`. The first call answers with a confirmation request rather than a deletion — the prompt includes the file's byte size, so the destructive blast radius is visible before the user confirms — and the tool is retried with the answer. Declining or cancelling fails the call with `cancelled` and issues no `DELETE`; the `destructiveHint` annotation also surfaces the operation in the host's approval flow. The output reports `previousSizeInBytes` (size at the moment of deletion) and `currentSizeInBytes: 0`.
 
 The confirmation is not optional and has no fallback path: a client that cannot serve the input round-trip cannot complete a delete. Every other tool is unaffected.
+
+### Vault structure tools
+
+`obsidian_create_folder` creates nested folders idempotently. `obsidian_move_path` moves or renames either files or folders through Obsidian's native FileManager, creating missing destination parents and allowing Obsidian to update internal links. `obsidian_delete_folder` removes a folder recursively using Obsidian's configured trash behavior by default, or permanent deletion when explicitly requested; it is gated by `OBSIDIAN_ENABLE_DELETE=true` together with note deletion.
 
 ---
 
@@ -213,6 +241,8 @@ Obsidian-specific:
 - Tag reconciliation across both representations: frontmatter `tags:` array and inline `#tag` syntax (skipping fenced code blocks)
 - Search across up to three modes: text, JSONLogic, and (when the plugin is reachable) BM25-ranked Omnisearch — cursor-paginated per the MCP 2025-11-25 spec, with per-file match clipping in text mode
 - Required human-in-the-loop confirmation for destructive deletes — a multi-round-trip `input_required` round served on both protocol revisions, with no unconfirmed path through the tool
+- Native vault structure management: create folders, move/rename files or folders with Obsidian link updates, and delete folders through trash or permanent removal
+- Native Excalidraw Automation API integration: semantic create/read/add/update/delete, deterministic layout, integrity validation, PNG preview export, and idempotent note embedding
 - Folder-scoped read/write permissions via `OBSIDIAN_READ_PATHS` / `OBSIDIAN_WRITE_PATHS` and a global `OBSIDIAN_READ_ONLY` kill switch — denies are typed `path_forbidden` with the active scope echoed back in the error data
 - Opt-in command-palette pair (`obsidian_list_commands` + `obsidian_execute_command`) — registered only when `OBSIDIAN_ENABLE_COMMANDS=true`
 - Forgiving path resolution on `obsidian_get_note` and `obsidian_open_in_ui` — silently retries case-mismatched paths against the canonical filename, throws `Conflict` on ambiguous case matches, and enriches `NotFound` with `Did you mean: …?` suggestions when only near-matches exist. `obsidian_delete_note` is deliberately excluded — a destructive op shouldn't silently rewrite the target path.
@@ -270,6 +300,7 @@ MCP_TRANSPORT_TYPE=http OBSIDIAN_API_KEY=... bun run start:http
 - The [Obsidian Local REST API](https://github.com/coddingtonbear/obsidian-local-rest-api) plugin, **v4.0.0 through v5.x**, installed and enabled in your vault. Generate an API key in **Settings → Community Plugins → Local REST API** and copy it into `OBSIDIAN_API_KEY`. Plugin v6.0 removes the markdown-patch 1.x wire format this server pins for section-targeted writes and the document map.
 - Periodic-note targets (`target: { "type": "periodic" }`) additionally need plugin **v5.0.1 or earlier** — v5.0.2 removed the built-in `/periodic/` routes. Every other target type is unaffected.
 - An MCP client that can answer an input request (elicitation). `obsidian_delete_note` always asks for confirmation before deleting, so a client without that support can read and write notes but cannot delete one.
+- Optional: the [Obsidian Excalidraw](https://github.com/zsviczian/obsidian-excalidraw-plugin) plugin installed and enabled to use the eleven drawing tools. Other note and vault tools do not require it.
 - This server defaults to `http://127.0.0.1:27123` for simplicity. Enable **"Non-encrypted (HTTP) Server"** in the plugin settings to use it. To use the always-on HTTPS port instead, set `OBSIDIAN_BASE_URL=https://127.0.0.1:27124`; the plugin's self-signed cert is handled by `OBSIDIAN_VERIFY_SSL=false` (the default).
 
 ### Installation
@@ -307,7 +338,10 @@ MCP_TRANSPORT_TYPE=http OBSIDIAN_API_KEY=... bun run start:http
 | `OBSIDIAN_BASE_URL` | Base URL of the Local REST API plugin. Use `https://127.0.0.1:27124` for the always-on HTTPS port (self-signed cert). | `http://127.0.0.1:27123` |
 | `OBSIDIAN_VERIFY_SSL` | Verify the TLS certificate. Default `false` because the plugin uses a self-signed cert. On Node, the dispatcher's `rejectUnauthorized` option handles this without any process-wide change. On Bun, the runtime ignores that option, so the service additionally sets `NODE_TLS_REJECT_UNAUTHORIZED=0` — that fallback is scoped to Bun only. | `false` |
 | `OBSIDIAN_REQUEST_TIMEOUT_MS` | Per-request timeout in milliseconds. | `30000` |
+| `OBSIDIAN_CLI_PATH` | Obsidian CLI executable for native file/folder structure operations. It is invoked directly without a shell. | `obsidian` |
+| `OBSIDIAN_VAULT_NAME` | Optional exact vault name for CLI operations. When unset, the active vault is used. | unset |
 | `OBSIDIAN_ENABLE_COMMANDS` | Opt-in flag for the command-palette pair (`obsidian_list_commands` + `obsidian_execute_command`). Off by default — Obsidian commands are opaque and can be destructive. | `false` |
+| `OBSIDIAN_ENABLE_DELETE` | Opt-in flag for note and folder deletion. Off by default, so both delete tools are absent from `tools/list`. | `false` |
 | `OBSIDIAN_READ_PATHS` | Comma-separated vault-relative folder allowlist for read operations. Prefix-based with implicit recursion; case-insensitive; trailing slashes normalized. Unset = full vault. Write paths are implicitly readable. | unset |
 | `OBSIDIAN_WRITE_PATHS` | Comma-separated vault-relative folder allowlist for write operations. Same syntax as `OBSIDIAN_READ_PATHS`. Unset = full vault. | unset |
 | `OBSIDIAN_READ_ONLY` | Global kill switch. When `true`, denies every write regardless of `OBSIDIAN_WRITE_PATHS`, and suppresses the `OBSIDIAN_ENABLE_COMMANDS` pair (commands can mutate). | `false` |

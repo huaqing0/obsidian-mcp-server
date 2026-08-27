@@ -12,7 +12,10 @@ const ENV_KEYS = [
   'OBSIDIAN_BASE_URL',
   'OBSIDIAN_VERIFY_SSL',
   'OBSIDIAN_REQUEST_TIMEOUT_MS',
+  'OBSIDIAN_CLI_PATH',
+  'OBSIDIAN_VAULT_NAME',
   'OBSIDIAN_ENABLE_COMMANDS',
+  'OBSIDIAN_ENABLE_DELETE',
   'OBSIDIAN_READ_PATHS',
   'OBSIDIAN_WRITE_PATHS',
   'OBSIDIAN_READ_ONLY',
@@ -39,7 +42,10 @@ describe('getServerConfig', () => {
       baseUrl: 'http://127.0.0.1:27123',
       verifySsl: false,
       requestTimeoutMs: 30_000,
+      cliPath: 'obsidian',
+      vaultName: undefined,
       enableCommands: false,
+      enableDelete: false,
       readPaths: undefined,
       writePaths: undefined,
       readOnly: false,
@@ -50,18 +56,22 @@ describe('getServerConfig', () => {
     vi.stubEnv('OBSIDIAN_API_KEY', 'k');
     vi.stubEnv('OBSIDIAN_VERIFY_SSL', '1');
     vi.stubEnv('OBSIDIAN_ENABLE_COMMANDS', 'true');
+    vi.stubEnv('OBSIDIAN_ENABLE_DELETE', '1');
     const config = getServerConfig();
     expect(config.verifySsl).toBe(true);
     expect(config.enableCommands).toBe(true);
+    expect(config.enableDelete).toBe(true);
   });
 
   it('parses recognized falsy strings (no, off, 0, false) to false', () => {
     vi.stubEnv('OBSIDIAN_API_KEY', 'k');
     vi.stubEnv('OBSIDIAN_VERIFY_SSL', 'no');
     vi.stubEnv('OBSIDIAN_ENABLE_COMMANDS', 'off');
+    vi.stubEnv('OBSIDIAN_ENABLE_DELETE', 'no');
     const config = getServerConfig();
     expect(config.verifySsl).toBe(false);
     expect(config.enableCommands).toBe(false);
+    expect(config.enableDelete).toBe(false);
   });
 
   it('rejects unrecognized boolean strings at startup', () => {
@@ -80,6 +90,24 @@ describe('getServerConfig', () => {
     vi.stubEnv('OBSIDIAN_API_KEY', 'k');
     vi.stubEnv('OBSIDIAN_BASE_URL', 'https://127.0.0.1:27124');
     expect(getServerConfig().baseUrl).toBe('https://127.0.0.1:27124');
+  });
+
+  it('honors Obsidian CLI path and exact vault name', () => {
+    vi.stubEnv('OBSIDIAN_API_KEY', 'k');
+    vi.stubEnv('OBSIDIAN_CLI_PATH', '/usr/local/bin/obsidian');
+    vi.stubEnv('OBSIDIAN_VAULT_NAME', 'My Vault');
+    const config = getServerConfig();
+    expect(config.cliPath).toBe('/usr/local/bin/obsidian');
+    expect(config.vaultName).toBe('My Vault');
+  });
+
+  it('treats empty OBSIDIAN_CLI_PATH and OBSIDIAN_VAULT_NAME as unset', () => {
+    vi.stubEnv('OBSIDIAN_API_KEY', 'k');
+    vi.stubEnv('OBSIDIAN_CLI_PATH', '');
+    vi.stubEnv('OBSIDIAN_VAULT_NAME', '');
+    const config = getServerConfig();
+    expect(config.cliPath).toBe('obsidian');
+    expect(config.vaultName).toBeUndefined();
   });
 
   it('throws a configuration error mentioning OBSIDIAN_API_KEY when missing', () => {

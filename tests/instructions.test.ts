@@ -43,4 +43,10 @@ describe('server instructions — markdown backtick wrapping', () => {
   it('wraps the hierarchical tag notation in backticks', () => {
     expect(baselineInstructionsLiteral()).toMatch(/`parent\/child`/);
   });
+
+  it('advertises conditional visual-concept image search', () => {
+    expect(indexSource).toContain(
+      'visual-concept image matches when AI Image Analyzer indexing is enabled',
+    );
+  });
 });

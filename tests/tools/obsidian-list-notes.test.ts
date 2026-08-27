@@ -6,7 +6,7 @@
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { obsidianListNotes } from '@/mcp-server/tools/definitions/obsidian-list-notes.tool.js';
 import { setupHarness } from '../helpers.js';
 
@@ -171,6 +171,28 @@ describe('obsidian_list_notes / recursive walk', () => {
 });
 
 describe('obsidian_list_notes / caps and errors', () => {
+  it('returns an empty listing when Local REST reports 404 for a verified empty folder', async () => {
+    harness
+      .current()
+      .pool.intercept({ path: '/vault/Empty/', method: 'GET' })
+      .reply(404, { errorCode: 40400, message: 'Folder not found' });
+    vi.spyOn(harness.current().service, 'getVaultPathInfo').mockResolvedValue({
+      exists: true,
+      path: 'Empty',
+      type: 'folder',
+      fileCount: 0,
+      folderCount: 0,
+    });
+
+    const out = await obsidianListNotes.handler(
+      obsidianListNotes.input.parse({ path: 'Empty', depth: 1 }),
+      createMockContext({ errors: obsidianListNotes.errors }),
+    );
+
+    expect(out.entries).toEqual([]);
+    expect(out.totals).toEqual({ entries: 0, files: 0, directories: 0 });
+  });
+
   it('caps entries at the global limit and reports `excluded.reason: entry_cap`', async () => {
     const many = Array.from({ length: 1100 }, (_, i) => `n${i}.md`);
     harness
